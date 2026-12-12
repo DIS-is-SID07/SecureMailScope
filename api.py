@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -142,3 +143,9 @@ def monitor_history(domain: str):
         }
     finally:
         conn.close()
+
+# Serve the built React frontend from this same service in production.
+# The API routes above remain available under /api.
+FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
