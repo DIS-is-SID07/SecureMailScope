@@ -10,9 +10,9 @@ RUN npm run build
 FROM python:3.12-slim
 WORKDIR /app
 
-ENV PYTHONDONTWRITEBYTECODE=1 \\
-    PYTHONUNBUFFERED=1 \\
-    POSTURE_DB=/tmp/posture_history.db
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV POSTURE_DB=/tmp/posture_history.db
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
