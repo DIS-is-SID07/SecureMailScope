@@ -1,0 +1,27 @@
+
+# Python environment and temporary files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Private configuration and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Frontend dependencies and build output
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Private databases and email samples
+*.db
+*.sqlite
+*.sqlite3
+*.eml
+*.msg
+
+# Local logs
+*.log
