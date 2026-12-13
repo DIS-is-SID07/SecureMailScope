@@ -27,7 +27,7 @@ const statusTone = state => {
 }
 function App() {
   const [page,setPage] = useState('overview')
-  const [domain,setDomain] = useState('gmail.com')
+  const [domain,setDomain] = useState('')
   const [report,setReport] = useState(null)
   const [raw,setRaw] = useState(null)
   const [busy,setBusy] = useState(false)
