@@ -4,7 +4,7 @@ import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, Check, ChevronDown,
   CircleHelp, Clock3, Download, FileText, Globe2, LayoutDashboard, LockKeyhole,
   Mail, Menu, Plus, RefreshCw, Search, Settings2, Shield, ShieldAlert, ShieldCheck,
-  SlidersHorizontal, Sparkles, UploadCloud, X, Zap
+  SlidersHorizontal, Sparkles, UploadCloud, X, Zap, Server, Route, Fingerprint, FileSearch, AlertTriangle
 } from 'lucide-react'
 import {
   Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis
@@ -19,6 +19,93 @@ const nav = [
   { id: 'monitoring', label: 'Monitoring', icon: Activity },
 ]
 const fmtDate = value => value ? new Date(value).toLocaleString() : '—'
+
+// Read-only browser-side extraction for the route visualization. The existing
+// /api/email/analyze request and its payload remain unchanged.
+function parseMailTrace(source) {
+  const normalized = String(source || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const headerBlock = normalized.split('\n\n', 1)[0] || ''
+  const unfolded = headerBlock.replace(/\n[\t ]+/g, ' ')
+  const headers = unfolded.split('\n')
+  const fromLine = headers.find(line => /^From:/i.test(line)) || ''
+  const fromValue = fromLine.replace(/^From:\s*/i, '').trim()
+  const emailMatch = fromValue.match(/[A-Z0-9._%+-]+@([A-Z0-9.-]+\.[A-Z]{2,})/i)
+  const senderDomain = emailMatch?.[1]?.toLowerCase() || (fromValue.match(/@([A-Z0-9.-]+\.[A-Z]{2,})/i)?.[1] || 'Sender domain unavailable')
+  const received = headers.filter(line => /^Received:/i.test(line)).reverse()
+  const hops = received.map((line, index) => {
+    const value = line.replace(/^Received:\s*/i, '').trim()
+    const from = value.match(/\bfrom\s+([^\s()[\];]+)/i)?.[1] || ''
+    const by = value.match(/\bby\s+([^\s()[\];]+)/i)?.[1] || ''
+    const ips = value.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || []
+    const bracketIp = value.match(/\[([0-9a-f:]{3,})\]/i)?.[1]
+    const host = by || from || `Unresolved relay ${index + 1}`
+    return { id: index + 1, host, from, by, ip: ips[0] || bracketIp || '', detail: value }
+  })
+  return { senderDomain, fromValue: fromValue || 'From header unavailable', hops, receivedCount: received.length }
+}
+function MatrixRain() {
+  useEffect(() => {
+    const canvas = document.getElementById('matrix-rain')
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const chars = 'アァカサタナハマヤャラワン012345789アイウエオ<>/{}[]01'
+    let width = 0
+    let height = 0
+    let drops = []
+    let frame = 0
+    let raf = 0
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.25)
+      width = window.innerWidth
+      height = window.innerHeight
+      canvas.width = Math.floor(width * dpr)
+      canvas.height = Math.floor(height * dpr)
+      canvas.style.width = `${width}px`
+      canvas.style.height = `${height}px`
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      const columns = Math.ceil(width / 22)
+      drops = Array.from({ length: columns }, () => Math.random() * -height / 18)
+      ctx.clearRect(0, 0, width, height)
+    }
+
+    const draw = () => {
+      frame++
+      // Draw every third frame for a slower, quieter animation.
+      if (frame % 3 === 0) {
+        ctx.fillStyle = 'rgba(5, 9, 6, 0.10)'
+        ctx.fillRect(0, 0, width, height)
+        ctx.font = '12px monospace'
+        drops.forEach((drop, i) => {
+          const char = chars[Math.floor(Math.random() * chars.length)]
+          const x = i * 22
+          const y = drop * 18
+          ctx.fillStyle = `rgba(91, 190, 112, ${0.18 + Math.random() * 0.22})`
+          ctx.fillText(char, x, y)
+          if (y > height && Math.random() > 0.985) drops[i] = 0
+          else drops[i] += 0.34 + Math.random() * 0.22
+        })
+      }
+      raf = window.requestAnimationFrame(draw)
+    }
+
+    resize()
+    const onResize = () => resize()
+    window.addEventListener('resize', onResize)
+    if (!reducedMotion) raf = window.requestAnimationFrame(draw)
+
+    return () => {
+      window.cancelAnimationFrame(raf)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [])
+
+  return <canvas id="matrix-rain" className="matrix-rain" aria-hidden="true" />
+}
+
 const statusTone = state => {
   if (['strong','hard','ok','reject','quarantine','enforce','present','valid','tls12','tls13','signed'].includes(String(state).toLowerCase())) return 'good'
   if (['soft','testing','weak','none','expiring'].includes(String(state).toLowerCase())) return 'warn'
@@ -38,6 +125,7 @@ function App() {
   const [watchlist,setWatchlist] = useState([])
   const [emailReport,setEmailReport] = useState(null)
   const [emailFile,setEmailFile] = useState(null)
+  const [emailTrace,setEmailTrace] = useState(null)
   const [emailBusy,setEmailBusy] = useState(false)
   const [toast,setToast] = useState('')
 
@@ -75,8 +163,10 @@ function App() {
   async function analyzeEmail(e) {
     e.preventDefault()
     if(!emailFile) return
-    setEmailBusy(true); setError(''); setEmailReport(null)
+    setEmailBusy(true); setError(''); setEmailReport(null); setEmailTrace(null)
     try {
+      const rawEmail = await emailFile.text()
+      setEmailTrace(parseMailTrace(rawEmail))
       const fd=new FormData(); fd.append('file',emailFile)
       const data=await request('/api/email/analyze',{method:'POST',body:fd})
       setEmailReport(data)
@@ -97,7 +187,7 @@ function App() {
   const scoredEarned=scored.reduce((a,c)=>a+(c.earned ?? 0),0)
   const scoreTone=score>=80?'good':score>=55?'warn':'bad'
 
-  return <div className="app-shell">
+  return <><MatrixRain/><div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><ShieldCheck size={22}/></div><div><div className="brand-name">securemail<span>scope</span></div><div className="brand-sub">EMAIL SECURITY INTELLIGENCE</div></div></div>
       <div className="workspace"><div className="workspace-dot"/> LOCAL WORKSPACE <ChevronDown size={13}/></div>
@@ -115,7 +205,8 @@ function App() {
         <div className="top-actions"><div className={`api-pill ${apiState}`}><span/>{apiState==='online'?'API connected':apiState==='offline'?'API offline':'Connecting'}</div><button className="icon-btn" title="Notifications" onClick={()=>setToast('No new notifications.')}><Bell size={17}/></button><div className="top-avatar">S</div></div>
       </header>
 
-      <div className="content">
+      <div className={`content command-layout ${page!=='overview' ? 'no-intel-rail' : ''}`}>
+        <div className="primary-workspace">
         {error&&<div className="alert error"><ShieldAlert size={17}/><span>{error}</span><button onClick={()=>setError('')}><X size={16}/></button></div>}
         {page==='overview'&&<section>
           <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot"/> SECURITY OPERATIONS</div><h1>Good to see you.</h1><p>Your email security posture, at a glance.</p></div><button className="btn btn-primary" onClick={()=>setPage('scanner')}><Plus size={16}/> New assessment</button></div>
@@ -135,15 +226,61 @@ function App() {
           <div className="panel scan-form-panel"><form onSubmit={runScan}><label>DOMAIN NAME</label><div className="input-wrap"><Globe2 size={17}/><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/></div><label>DKIM SELECTORS <span className="label-help">Comma-separated names to discover public keys</span></label><input className="plain-input" value={selectors} onChange={e=>setSelectors(e.target.value)}/><label className="check-option"><input type="checkbox" checked={mxProbe} onChange={e=>setMxProbe(e.target.checked)}/><span><strong>Run SMTP TLS / certificate diagnostics</strong><small>Uses outbound port 25. Leave off if your network blocks SMTP.</small></span></label><div className="form-actions"><button className="btn btn-primary" disabled={busy||apiState!=='online'}>{busy?<><RefreshCw size={15} className="spin"/> Running checks…</>:<>Start assessment <ArrowRight size={15}/></>}</button><span className="muted tiny">Rule-based score is the official result.</span></div></form></div>
           {report&&<><div className="section-title-row section-gap"><div><h2>Assessment results</h2><p>{report.domain} · {fmtDate(raw?.checked_at)}</p></div><div className="heading-actions"><button className="btn btn-secondary" onClick={addWatch}><Plus size={15}/> Add to monitoring</button><button className="btn btn-secondary" onClick={()=>{const blob=new Blob([JSON.stringify({report,raw},null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`${report.domain}_posture.json`;a.click();URL.revokeObjectURL(a.href)}}><Download size={15}/> Export JSON</button></div></div>
           <div className="result-summary panel"><div className="result-score"><strong>{report.score??'—'}</strong><span>/100</span></div><div className="result-info"><h3>{report.domain}</h3><p>{report.summary}</p><div className="result-tags"><span className="tag">{report.assessment_status}</span><span className="tag">{report.evidence_coverage}% evidence coverage</span><span className="tag">Official: rules</span></div></div></div>
-          <div className="panel section-gap"><div className="panel-heading"><div><h3>Check-by-check breakdown</h3><p>Unknown means insufficient evidence, not a confirmed failure.</p></div></div><div className="table-wrap"><table><thead><tr><th>CONTROL</th><th>RESULT</th><th>POINTS</th><th>TYPE</th></tr></thead><tbody>{checks.map(c=><tr key={c.key}><td><strong>{c.label}</strong><small>{c.key}</small></td><td><Status state={c.state}/></td><td>{c.earned===null?'—':`${c.earned} / ${c.weight}`}</td><td>{c.role==='scored'?'Scored':'Diagnostic'}</td></tr>)}</tbody></table></div></div>
-          {findings.length>0&&<div className="panel section-gap"><div className="panel-heading"><div><h3>Findings & recommendations</h3><p>Generated by the transparent rule engine</p></div></div>{findings.map((f,i)=><div className="finding-row detailed" key={i}><span className={`finding-icon ${f.severity}`}><ShieldAlert size={15}/></span><div><div className="finding-title">{f.issue}</div><p>{f.fix}</p></div><span className={`severity-label ${f.severity}`}>{f.severity}</span></div>)}</div>}
+          <div className="scan-results-grid section-gap">
+            <section className="panel scan-checks-panel">
+              <div className="panel-heading"><div><span className="panel-kicker">01 / VERIFICATION</span><h3>Security check results</h3><p>Unknown means insufficient evidence, not a confirmed failure.</p></div><span className="count-pill">{checks.length} checks</span></div>
+              <div className="table-wrap"><table><thead><tr><th>CONTROL</th><th>RESULT</th><th>POINTS</th><th>TYPE</th></tr></thead><tbody>{checks.map(c=><tr key={c.key}><td><strong>{c.label}</strong><small>{c.key}</small></td><td><Status state={c.state}/></td><td>{c.earned===null?'—':`${c.earned} / ${c.weight}`}</td><td>{c.role==='scored'?'Scored':'Diagnostic'}</td></tr>)}</tbody></table></div>
+              <div className="checks-footnote"><ShieldCheck size={14}/> Scores are calculated by the existing rule-based engine.</div>
+            </section>
+            <section className="panel mitigation-panel">
+              <div className="panel-heading"><div><span className="panel-kicker">02 / REMEDIATION</span><h3>Mitigation priorities</h3><p>Recommended actions from verified findings.</p></div><span className="count-pill">{findings.length} items</span></div>
+              {findings.length ? <div className="mitigation-list">{findings.map((f,i)=><article className={`mitigation-card ${String(f.severity||'low').toLowerCase()}`} key={`${f.issue}-${i}`}>
+                <div className="mitigation-card-top"><span className="mitigation-index">ACTION {String(i+1).padStart(2,'0')}</span><span className={`severity-label ${f.severity}`}>{f.severity||'Review'}</span></div>
+                <h4>{f.issue}</h4><p>{f.fix}</p>
+              </article>)}</div> : <div className="mitigation-empty"><Check size={22}/><strong>No actionable findings</strong><span>No remediation items were returned by the verified checks in this assessment.</span></div>}
+            </section>
+          </div>
           </>}
         </section>}
 
-        {page==='email'&&<section>
-          <div className="page-heading"><div><div className="eyebrow">MESSAGE INSPECTION</div><h1>Email analysis</h1><p>Inspect a real email for suspicious signals and authentication evidence.</p></div></div>
-          <div className="panel upload-panel"><form onSubmit={analyzeEmail}><div className="upload-icon"><UploadCloud size={25}/></div><h3>Upload an email message</h3><p>Choose an original .eml or .txt file with its full headers.</p><label className="file-picker"><input type="file" accept=".eml,.txt,message/rfc822" onChange={e=>setEmailFile(e.target.files?.[0]||null)}/><FileText size={16}/>{emailFile?emailFile.name:'Choose email file'}</label><button className="btn btn-primary" disabled={!emailFile||emailBusy}>{emailBusy?'Analyzing…':'Analyze message'} <ArrowRight size={15}/></button><small>Files are processed locally and are not saved by this interface.</small></form></div>
-          {emailReport&&<div className="panel section-gap"><div className="panel-heading"><div><h3>Message assessment</h3><p>{emailReport.subject||'Email message'}</p></div><span className={`status-chip ${emailReport.verdict==='low risk'?'good':emailReport.verdict==='suspicious'?'warn':'bad'}`}>{emailReport.verdict}</span></div><div className="email-metrics"><div><small>Risk score</small><strong>{emailReport.risk_score}/100</strong></div><div><small>Authentication results</small><strong>{emailReport.authentication_verified?'Present':'Missing'}</strong></div><div><small>Independent DKIM</small><strong>{emailReport.dkim_verification?.status||'Unknown'}</strong></div></div><p className="summary-text">{emailReport.summary}</p>{emailReport.findings?.map((f,i)=><div className="finding-row" key={i}><span className={`finding-icon ${f.severity}`}><ShieldAlert size={15}/></span><div><div className="finding-title">{f.issue}</div><p>{f.advice}</p></div></div>)}</div>}
+        {page==='email'&&<section className="email-workspace">
+          <div className="page-heading email-page-heading"><div><div className="eyebrow"><span className="eyebrow-dot"/> MESSAGE FORENSICS</div><h1>Email analysis</h1><p>Trace the message route, inspect authentication evidence and review suspicious signals.</p></div><div className="email-heading-tag"><Route size={14}/> HEADER-BASED ROUTE TRACE</div></div>
+
+          <div className="email-intake-grid">
+            <div className="panel email-upload-card"><form onSubmit={analyzeEmail}>
+              <div className="email-card-kicker">01 / INGEST MESSAGE</div><div className="upload-icon"><UploadCloud size={24}/></div>
+              <h3>Drop into the investigation</h3><p>Upload the original message with its full headers for the best route reconstruction.</p>
+              <label className="email-dropzone"><input type="file" accept=".eml,.txt,message/rfc822" onChange={e=>{setEmailFile(e.target.files?.[0]||null);setEmailReport(null);setEmailTrace(null)}}/><FileSearch size={21}/><strong>{emailFile?emailFile.name:'Choose an email file'}</strong><span>{emailFile?`${(emailFile.size/1024).toFixed(1)} KB · Ready to inspect`:'Supported formats: .eml and .txt'}</span></label>
+              <button className="btn btn-primary email-analyze-btn" disabled={!emailFile||emailBusy}>{emailBusy?<><RefreshCw size={15} className="spin"/> Analyzing message…</>:'Run forensic analysis'} {!emailBusy&&<ArrowRight size={15}/>}</button>
+              <small className="email-privacy-note"><LockKeyhole size={12}/> File is submitted to your configured SecureMailScope API for analysis.</small>
+            </form></div>
+            <div className="panel email-intake-aside"><div className="email-card-kicker">WHAT YOU'LL SEE</div><h3>From origin to inbox.</h3><p className="email-aside-copy">A readable investigation view that connects the message headers with the security checks returned by SecureMailScope.</p>
+              <div className="email-feature-row"><span><Route size={16}/></span><div><strong>Mail route</strong><small>Received-header relay sequence</small></div></div>
+              <div className="email-feature-row"><span><Fingerprint size={16}/></span><div><strong>Authentication</strong><small>SPF, DKIM and DMARC evidence</small></div></div>
+              <div className="email-feature-row"><span><AlertTriangle size={16}/></span><div><strong>Threat findings</strong><small>Severity and recommended actions</small></div></div>
+              <div className="email-aside-foot"><ShieldCheck size={14}/> Header-derived evidence only · no invented route hops</div>
+            </div>
+          </div>
+
+          {emailBusy&&<div className="panel email-scanning-state"><div className="scan-pulse"><Activity size={20}/></div><div><strong>Inspecting message evidence</strong><p>Analyzing the uploaded message and assembling its visible header route…</p></div><span className="scan-state-label">IN PROGRESS</span></div>}
+
+          {emailReport&&<div className="email-report-stack section-gap">
+            <div className="panel email-verdict-panel"><div className="email-verdict-main"><div className="email-card-kicker">02 / ASSESSMENT SUMMARY</div><h2>{emailReport.verdict||'Message analyzed'}</h2><p>{emailReport.subject||'Email message'} · {emailTrace?.fromValue||'Sender details unavailable'}</p></div><div className="email-risk-score"><span>RISK SCORE</span><strong>{emailReport.risk_score??'—'}<small>/100</small></strong></div></div>
+            <div className="email-metrics email-metrics-refined"><div><small>Authentication results</small><strong>{emailReport.authentication_verified?'Present':'Not verified'}</strong><span>{emailReport.authentication_verified?'Evidence detected':'Review message headers'}</span></div><div><small>Independent DKIM</small><strong>{emailReport.dkim_verification?.status||'Unknown'}</strong><span>Signature verification</span></div><div><small>Received hops</small><strong>{emailTrace?.receivedCount??0}</strong><span>Extracted from message headers</span></div></div>
+
+            <div className="email-analysis-grid">
+              <div className="panel email-route-panel"><div className="panel-heading"><div><div className="email-card-kicker">03 / TRANSPORT TRACE</div><h3>Message route</h3><p>Reconstructed from the message's Received headers, in apparent chronological order.</p></div><span className="route-count">{emailTrace?.receivedCount??0} HOPS</span></div>
+                <div className="route-origin"><span className="route-node-icon"><Mail size={17}/></span><div><small>FROM ADDRESS / SENDER DOMAIN</small><strong>{emailTrace?.senderDomain||'Unavailable'}</strong><span>{emailTrace?.fromValue||'From header not found'}</span></div><span className="route-evidence-badge">HEADER</span></div>
+                {emailTrace?.hops?.length?<div className="route-timeline">{emailTrace.hops.map((hop,i)=><div className="route-hop" key={`${hop.id}-${hop.host}`}><div className="route-hop-track"><span className="route-hop-dot"><Server size={13}/></span>{i<emailTrace.hops.length-1&&<i/>}</div><div className="route-hop-content"><div className="route-hop-top"><strong>{hop.host}</strong><span>HOP {String(i+1).padStart(2,'0')}</span></div><p>{hop.from?`Received from ${hop.from}`:'Relay identified from header'}</p><div className="route-hop-meta">{hop.ip&&<code>{hop.ip}</code>}{hop.by&&<span>Delivered to {hop.by}</span>}</div><details><summary>View raw header evidence</summary><code>{hop.detail}</code></details></div></div>)}</div>:<div className="route-empty"><Route size={22}/><strong>No Received hops found</strong><span>This file may not include full transport headers. The route cannot be reconstructed from the available evidence.</span></div>}
+                <div className="route-disclaimer"><CircleHelp size={13}/> Server names and IPs are header evidence. They do not prove physical location or guarantee that every relay is visible.</div>
+              </div>
+
+              <div className="email-side-results"><div className="panel email-auth-panel"><div className="panel-heading"><div><div className="email-card-kicker">04 / TRUST SIGNALS</div><h3>Authentication status</h3><p>Results returned by the existing analyzer.</p></div></div><div className="email-auth-list">{[{name:'Authentication-Results',value:emailReport.authentication_verified?'Present':'Not verified',ok:!!emailReport.authentication_verified},{name:'Independent DKIM',value:emailReport.dkim_verification?.status||'Unknown',ok:String(emailReport.dkim_verification?.status||'').toLowerCase().includes('pass')||String(emailReport.dkim_verification?.status||'').toLowerCase().includes('valid')}].map((item,i)=><div className="email-auth-row" key={item.name}><span className={item.ok?'auth-icon good':'auth-icon neutral'}>{item.ok?<Check size={14}/>:<CircleHelp size={14}/>}</span><div><strong>{item.name}</strong><small>{item.value}</small></div></div>)}</div></div>
+                <div className="panel email-summary-panel"><div className="panel-heading"><div><div className="email-card-kicker">05 / ANALYST NOTES</div><h3>Message summary</h3></div></div><p>{emailReport.summary||'No summary was returned for this message.'}</p></div></div>
+            </div>
+
+            <div className="panel email-findings-panel"><div className="panel-heading"><div><div className="email-card-kicker">06 / INVESTIGATION OUTPUT</div><h3>Threat findings & recommended actions</h3><p>Prioritized observations from the existing email analyzer.</p></div><span className="count-pill">{emailReport.findings?.length||0} findings</span></div>{emailReport.findings?.length?emailReport.findings.map((f,i)=><article className="email-threat-row" key={`${f.issue}-${i}`}><span className={`finding-icon ${String(f.severity||'low').toLowerCase()}`}><ShieldAlert size={16}/></span><div className="email-threat-copy"><div className="email-threat-title">{f.issue||'Finding'}</div><p>{f.advice||'No recommendation supplied.'}</p></div><span className={`severity-label ${String(f.severity||'low').toLowerCase()}`}>{f.severity||'INFO'}</span></article>):<div className="email-no-findings"><Check size={19}/><strong>No findings returned</strong><span>The analyzer did not report any actionable findings for this message.</span></div>}</div>
+          </div>}
         </section>}
 
         {page==='monitoring'&&<section>
@@ -151,11 +288,20 @@ function App() {
           <div className="panel"><div className="panel-heading"><div><h3>Domain watchlist</h3><p>Domains added to your existing SQLite monitoring database</p></div><span className="count-pill">{watchlist.length}</span></div><div className="watch-add"><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/><button className="btn btn-primary" onClick={addWatch}><Plus size={14}/> Add domain</button></div>{watchlist.length?<div className="table-wrap"><table><thead><tr><th>DOMAIN</th><th>SCORE</th><th>POSTURE</th><th>LAST SCAN</th><th></th></tr></thead><tbody>{watchlist.map(w=><tr key={w.domain}><td><strong>{w.domain}</strong></td><td>{w.score===null?'Not scanned':`${w.score}/100`}</td><td>{w.tier||'—'}</td><td>{fmtDate(w.scanned_at)}</td><td><button className="icon-btn danger-hover" onClick={()=>removeWatch(w.domain)} title="Remove"><X size={15}/></button></td></tr>)}</tbody></table></div>:<div className="empty-small">Your watchlist is empty. Add a domain from the scanner page using “Add to monitoring” in a future update.</div>}</div>
           <div className="notice section-gap"><CircleHelp size={17}/><div><strong>How monitoring works</strong><p>The existing Python scheduler performs recurring scans. This dashboard currently displays the watchlist and stored history; scheduled scanning is started separately with <code>python monitor.py run --every 60</code>.</p></div></div>
         </section>}
+        </div>
+        {page==='overview'&&<aside className="intel-rail" aria-label="Security operations status">
+          <div className="rail-heading"><span className="rail-live-dot"/> LIVE SYSTEMS <span className="rail-code">SYS.01</span></div>
+          <div className="rail-card api-rail"><div className="rail-card-label">API CONNECTION</div><div className={`rail-status ${apiState}`}><i/>{apiState==='online'?'CONNECTED':apiState==='offline'?'OFFLINE':'CHECKING'}</div><p>{apiState==='online'?'Security engine responding normally.':'Waiting for the local security engine.'}</p></div>
+          <div className="rail-card"><div className="rail-card-label">MONITORED DOMAINS</div><div className="rail-metric">{watchlist.length.toString().padStart(2,'0')}<span> / WATCHLIST</span></div><button className="rail-link" onClick={()=>setPage('monitoring')}>Open monitoring <ArrowRight size={13}/></button></div>
+          <div className="rail-card"><div className="rail-card-label">LATEST ASSESSMENT</div>{report?<><div className="rail-domain">{report.domain}</div><div className="rail-score">{report.score ?? '—'}<small>/100</small></div><div className="rail-meter"><i style={{width:`${Math.max(0,Math.min(100,Number(report.score)||0))}%`}}/></div><span className="rail-note">{report.assessment_status==='complete'?'ASSESSMENT COMPLETE':'ASSESSMENT INCOMPLETE'}</span></>:<><div className="rail-empty">NO SCAN DATA</div><button className="rail-link" onClick={()=>setPage('scanner')}>Start a scan <ArrowRight size={13}/></button></>}</div>
+          <div className="rail-card"><div className="rail-card-label">MESSAGE INSPECTION</div>{emailReport?<><div className="rail-domain">{emailReport.verdict || 'Analyzed'}</div><span className={`rail-verdict ${emailReport.verdict==='low risk'?'good':emailReport.verdict==='suspicious'?'warn':'bad'}`}>RISK {emailReport.risk_score ?? '—'} / 100</span></>:<><div className="rail-empty">AWAITING INPUT</div><button className="rail-link" onClick={()=>setPage('email')}>Analyze an email <ArrowRight size={13}/></button></>}</div>
+          <div className="rail-footer"><span>SECUREMAILSCOPE</span><span>LOCAL NODE · ENCRYPTED UI</span></div>
+        </aside>}
       </div>
       <footer><span>SECUREMAILSCOPE <b>·</b> LOCAL SECURITY WORKSPACE</span><span>Built for transparent email posture assessment</span></footer>
     </main>
     {toast&&<div className="toast"><Check size={16}/>{toast}</div>}
-  </div>
+  </div></>
 }
 function Status({state}) {
   const tone=statusTone(state)
