@@ -20,6 +20,47 @@ const nav = [
 ]
 const fmtDate = value => value ? new Date(value).toLocaleString() : '—'
 
+const postureLabel = tier => ({
+  low: 'Strong security posture',
+  medium: 'Moderate security posture',
+  high: 'Weak security posture',
+  unknown: 'Posture unknown'
+}[String(tier || 'unknown').toLowerCase()] || 'Posture unknown')
+
+function SummaryText({ text }) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
+  const inline = value => value.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
+    part.startsWith('**') && part.endsWith('**')
+      ? <strong key={i}>{part.slice(2, -2)}</strong>
+      : part
+  )
+  const blocks = []
+  let bullets = []
+  const flushBullets = () => {
+    if (bullets.length) {
+      blocks.push(<ul className="summary-list" key={`list-${blocks.length}`}>
+        {bullets.map((item, i) => <li key={i}>{inline(item)}</li>)}
+      </ul>)
+      bullets = []
+    }
+  }
+  lines.forEach((raw, index) => {
+    const line = raw.trim()
+    if (!line) { flushBullets(); return }
+    const bullet = line.match(/^(?:[-*•]|\d+[.)])\s+(.+)$/)
+    if (bullet) { bullets.push(bullet[1]); return }
+    flushBullets()
+    const heading = line.match(/^\*\*(.+)\*\*:?$/) || line.match(/^(Overall posture|Verified findings|What remains unknown|Recommended next steps):?$/i)
+    if (heading) {
+      blocks.push(<h4 className="summary-heading" key={`heading-${index}`}>{heading[1]}</h4>)
+    } else {
+      blocks.push(<p className="summary-paragraph" key={`paragraph-${index}`}>{inline(line.replace(/\*\*/g, ''))}</p>)
+    }
+  })
+  flushBullets()
+  return <div className="summary-content">{blocks}</div>
+}
+
 // Read-only browser-side extraction for the route visualization. The existing
 // /api/email/analyze request and its payload remain unchanged.
 function parseMailTrace(source) {
@@ -123,6 +164,8 @@ function App() {
   const [mxProbe,setMxProbe] = useState(false)
   const [selectors,setSelectors] = useState('google, selector1, selector2, default, k1, s1, s2, mail')
   const [watchlist,setWatchlist] = useState([])
+  const [monitorSettings,setMonitorSettings] = useState({enabled:false, interval_minutes:60, last_run:null, next_run:null, running:false})
+  const [monitorBusy,setMonitorBusy] = useState(false)
   const [emailReport,setEmailReport] = useState(null)
   const [emailFile,setEmailFile] = useState(null)
   const [emailTrace,setEmailTrace] = useState(null)
@@ -142,7 +185,27 @@ function App() {
   async function loadWatchlist() {
     try { const data=await request('/api/monitor/domains'); setWatchlist(data.domains || []) } catch {}
   }
-  useEffect(()=>{ checkApi(); loadWatchlist() },[])
+  async function loadMonitorSettings() {
+    try { const data=await request('/api/monitor/settings'); setMonitorSettings(data) } catch {}
+  }
+  async function saveMonitorSettings(patch) {
+    setMonitorBusy(true); setError('')
+    try {
+      const data=await request('/api/monitor/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...monitorSettings,...patch})})
+      setMonitorSettings(data); setToast(data.enabled?'Automatic monitoring enabled.':'Automatic monitoring paused.')
+    } catch(err) { setError(err.message) }
+    finally { setMonitorBusy(false) }
+  }
+  async function runMonitorNow() {
+    setMonitorBusy(true); setError('')
+    try {
+      const data=await request('/api/monitor/scan',{method:'POST'})
+      setToast(`Monitoring scan completed for ${data.results?.length || 0} domain(s).`)
+      await Promise.all([loadWatchlist(),loadMonitorSettings()])
+    } catch(err) { setError(err.message) }
+    finally { setMonitorBusy(false) }
+  }
+  useEffect(()=>{ checkApi(); loadWatchlist(); loadMonitorSettings() },[])
   useEffect(()=>{ if(!toast) return; const t=setTimeout(()=>setToast(''),3200); return ()=>clearTimeout(t) },[toast])
 
   async function runScan(e) {
@@ -150,7 +213,7 @@ function App() {
     setBusy(true); setError(''); setReport(null); setRaw(null)
     try {
       const data = await request('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-        domain, selectors:selectors.split(',').map(x=>x.trim()).filter(Boolean), include_mx_tls:mxProbe, scorer:'rules'
+        domain, selectors:selectors.split(',').map(x=>x.trim()).filter(Boolean), include_mx_tls:mxProbe, scorer:'model'
       })})
       setReport(data.report); setRaw(data.raw); setPage('scanner')
     } catch(err) { setError(err.message) }
@@ -213,7 +276,7 @@ function App() {
           <form className="scan-bar" onSubmit={runScan}><div className="scan-symbol"><Search size={19}/></div><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="Enter a domain, e.g. example.com"/><button className="btn btn-primary" disabled={busy||apiState!=='online'}>{busy?<><RefreshCw className="spin" size={15}/> Scanning</>:<>Run scan <ArrowRight size={15}/></>}</button></form>
           <div className="section-title-row"><div><h2>Posture overview</h2><p>Latest assessment summary</p></div><span className="live-label"><span/> LIVE WORKSPACE</span></div>
           {report?<div className="overview-grid">
-            <div className="panel score-panel"><div className="panel-top"><span className="panel-kicker">OFFICIAL POSTURE SCORE</span><span className="tag">RULE-BASED</span></div><div className="score-main"><div className={`score-ring ${scoreTone}`} style={{'--score':`${score||0}%`}}><div><strong>{score??'—'}</strong><small>/100</small></div></div><div className="score-copy"><h3>{report.domain}</h3><span className={`status-chip ${scoreTone}`}>{tier||'Unknown'} posture</span><p>{report.summary}</p></div></div><div className="score-foot"><div><small>Evidence coverage</small><strong>{report.evidence_coverage}%</strong></div><div className="mini-track"><i style={{width:`${report.evidence_coverage}%`}}/></div><span className="muted tiny">{report.assessment_status==='complete'?'Complete assessment':'Incomplete assessment'}</span></div></div>
+            <div className="panel score-panel"><div className="panel-top"><span className="panel-kicker">OFFICIAL POSTURE SCORE</span><span className="tag">RULE-BASED</span></div><div className="score-main"><div className={`score-ring ${scoreTone}`} style={{'--score':`${score||0}%`}}><div><strong>{score??'—'}</strong><small>/100</small></div></div><div className="score-copy"><h3>{report.domain}</h3><span className={`status-chip ${scoreTone}`}>{postureLabel(tier)}</span><p>{report.summary}</p></div></div><div className="score-foot"><div><small>Evidence coverage</small><strong>{report.evidence_coverage}%</strong></div><div className="mini-track"><i style={{width:`${report.evidence_coverage}%`}}/></div><span className="muted tiny">{report.assessment_status==='complete'?'Complete assessment':'Incomplete assessment'}</span></div></div>
             <div className="panel stat-panel"><div className="panel-kicker">CHECKS WITH EVIDENCE</div><div className="stat-big">{scored.filter(c=>c.state!==null&&c.state!=='unknown').length}<span>/{scored.length}</span></div><p>Scored controls returned a result.</p><div className="stat-bottom"><ShieldCheck size={15}/> {report.evidence_coverage}% weighted coverage</div></div>
             <div className="panel stat-panel"><div className="panel-kicker">ACTIONABLE FINDINGS</div><div className="stat-big">{findings.length}</div><p>Items identified by the rule engine.</p><div className="finding-counts"><span className="sev-dot high"/> {findings.filter(f=>f.severity==='high').length} high <span className="sev-dot medium"/> {findings.filter(f=>f.severity==='medium').length} medium <span className="sev-dot low"/> {findings.filter(f=>f.severity==='low').length} low</div></div>
           </div>:<div className="empty-hero panel"><div className="empty-orb"><Shield size={30}/></div><h2>Your security overview starts here</h2><p>Run your first domain assessment to see authentication, transport policy and DNS security signals in one place.</p><button className="btn btn-primary" onClick={runScan} disabled={busy||apiState!=='online'}>{busy?'Scanning…':'Assess '+domain} <ArrowRight size={15}/></button><small>Scans run locally through your Python security engine.</small></div>}
@@ -223,9 +286,13 @@ function App() {
 
         {page==='scanner'&&<section>
           <div className="page-heading"><div><div className="eyebrow">DOMAIN INTELLIGENCE</div><h1>Domain scanner</h1><p>Assess the email security configuration of a domain.</p></div></div>
-          <div className="panel scan-form-panel"><form onSubmit={runScan}><label>DOMAIN NAME</label><div className="input-wrap"><Globe2 size={17}/><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/></div><label>DKIM SELECTORS <span className="label-help">Comma-separated names to discover public keys</span></label><input className="plain-input" value={selectors} onChange={e=>setSelectors(e.target.value)}/><label className="check-option"><input type="checkbox" checked={mxProbe} onChange={e=>setMxProbe(e.target.checked)}/><span><strong>Run SMTP TLS / certificate diagnostics</strong><small>Uses outbound port 25. Leave off if your network blocks SMTP.</small></span></label><div className="form-actions"><button className="btn btn-primary" disabled={busy||apiState!=='online'}>{busy?<><RefreshCw size={15} className="spin"/> Running checks…</>:<>Start assessment <ArrowRight size={15}/></>}</button><span className="muted tiny">Rule-based score is the official result.</span></div></form></div>
+          <div className="panel scan-form-panel"><form onSubmit={runScan}><label>DOMAIN NAME</label><div className="input-wrap"><Globe2 size={17}/><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/></div><label>DKIM SELECTORS <span className="label-help">Comma-separated names to discover public keys</span></label><input className="plain-input" value={selectors} onChange={e=>setSelectors(e.target.value)}/>
+            <div className="scoring-engine-note"><span className="tag ml-tag">MACHINE LEARNING ACTIVE</span><strong>Primary scoring engine</strong><p>The trained Random Forest calculates the main posture score. Rule-based checks provide supporting evidence and remediation guidance.</p></div>
+            <label className="check-option"><input type="checkbox" checked={mxProbe} onChange={e=>setMxProbe(e.target.checked)}/><span><strong>Run SMTP TLS / certificate diagnostics</strong><small>Uses outbound port 25. Leave off if your network blocks SMTP.</small></span></label><div className="form-actions"><button className="btn btn-primary" disabled={busy||apiState!=='online'}>{busy?<><RefreshCw size={15} className="spin"/> Running checks…</>:<>Start assessment <ArrowRight size={15}/></>}</button><span className="muted tiny">Machine-learning model provides the primary score.</span></div></form></div>
           {report&&<><div className="section-title-row section-gap"><div><h2>Assessment results</h2><p>{report.domain} · {fmtDate(raw?.checked_at)}</p></div><div className="heading-actions"><button className="btn btn-secondary" onClick={addWatch}><Plus size={15}/> Add to monitoring</button><button className="btn btn-secondary" onClick={()=>{const blob=new Blob([JSON.stringify({report,raw},null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`${report.domain}_posture.json`;a.click();URL.revokeObjectURL(a.href)}}><Download size={15}/> Export JSON</button></div></div>
-          <div className="result-summary panel"><div className="result-score"><strong>{report.score??'—'}</strong><span>/100</span></div><div className="result-info"><h3>{report.domain}</h3><p>{report.summary}</p><div className="result-tags"><span className="tag">{report.assessment_status}</span><span className="tag">{report.evidence_coverage}% evidence coverage</span><span className="tag">Official: rules</span></div></div></div>
+          <div className="result-summary panel"><div className="result-score"><strong>{report.score??'—'}</strong><span>/100</span></div><div className="result-info"><div className="panel-kicker">PRIMARY MACHINE-LEARNING SCORE</div><h3>{report.domain}</h3><div className={`status-chip ${report.tier==='low'?'good':report.tier==='medium'?'warn':'bad'}`}>{postureLabel(report.tier)}</div><div className="result-tags"><span className="tag">{report.assessment_status}</span><span className="tag">{report.evidence_coverage}% evidence coverage</span><span className="tag">Random Forest</span></div></div></div>
+          <section className="ai-explanation-panel panel section-gap"><div className="ai-explanation-heading"><div><span className="panel-kicker">AI SECURITY ANALYST</span><h3>Assessment explanation</h3><p>What the findings mean and what to improve next.</p></div><span className="tag">{report.summary_source==='ollama'?'OLLAMA AI':'SYSTEM SUMMARY'}</span></div><div className="ai-explanation-body"><SummaryText text={report.summary}/></div></section>
+          <div className="ml-comparison-panel panel section-gap"><div className="ml-comparison-heading"><div><span className="panel-kicker">SUPPORTING VERIFICATION</span><h3>Rule-engine cross-check</h3><p>Transparent rubric score retained for comparison with the primary model result.</p></div><span className="tag">VERIFICATION</span></div><div className="ml-comparison-values"><div className="ml-value"><small>Primary ML score</small><strong>{report.score??'—'}<span>/100</span></strong><em>{postureLabel(report.tier)}</em></div><div className="ml-value"><small>Rule-engine reference</small><strong>{report.rule_score??'—'}<span>/100</span></strong><em>{postureLabel(report.rule_tier)}</em></div><div className="ml-value ml-delta"><small>Difference</small><strong>{report.score==null||report.rule_score==null?'—':Math.abs(report.score-report.rule_score)}<span> pts</span></strong><em>Model vs rubric</em></div></div><p className="ml-disclaimer">Training labels in the supplied dataset are derived from this project's scoring rubric. The model learns to approximate that rubric; it is not an independently validated predictor of real-world attacks. Evidence coverage is not model confidence.</p></div>
           <div className="scan-results-grid section-gap">
             <section className="panel scan-checks-panel">
               <div className="panel-heading"><div><span className="panel-kicker">01 / VERIFICATION</span><h3>Security check results</h3><p>Unknown means insufficient evidence, not a confirmed failure.</p></div><span className="count-pill">{checks.length} checks</span></div>
@@ -284,9 +351,28 @@ function App() {
         </section>}
 
         {page==='monitoring'&&<section>
-          <div className="page-heading"><div><div className="eyebrow">CONTINUOUS VISIBILITY</div><h1>Monitoring</h1><p>Keep a local watchlist and review recorded scan history.</p></div><button className="btn btn-secondary" onClick={loadWatchlist}><RefreshCw size={15}/> Refresh</button></div>
-          <div className="panel"><div className="panel-heading"><div><h3>Domain watchlist</h3><p>Domains added to your existing SQLite monitoring database</p></div><span className="count-pill">{watchlist.length}</span></div><div className="watch-add"><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/><button className="btn btn-primary" onClick={addWatch}><Plus size={14}/> Add domain</button></div>{watchlist.length?<div className="table-wrap"><table><thead><tr><th>DOMAIN</th><th>SCORE</th><th>POSTURE</th><th>LAST SCAN</th><th></th></tr></thead><tbody>{watchlist.map(w=><tr key={w.domain}><td><strong>{w.domain}</strong></td><td>{w.score===null?'Not scanned':`${w.score}/100`}</td><td>{w.tier||'—'}</td><td>{fmtDate(w.scanned_at)}</td><td><button className="icon-btn danger-hover" onClick={()=>removeWatch(w.domain)} title="Remove"><X size={15}/></button></td></tr>)}</tbody></table></div>:<div className="empty-small">Your watchlist is empty. Add a domain from the scanner page using “Add to monitoring” in a future update.</div>}</div>
-          <div className="notice section-gap"><CircleHelp size={17}/><div><strong>How monitoring works</strong><p>The existing Python scheduler performs recurring scans. This dashboard currently displays the watchlist and stored history; scheduled scanning is started separately with <code>python monitor.py run --every 60</code>.</p></div></div>
+          <div className="page-heading"><div><div className="eyebrow">CONTINUOUS VISIBILITY</div><h1>Monitoring</h1><p>Schedule recurring posture checks and review changes from this dashboard.</p></div><div className="heading-actions"><button className="btn btn-secondary" onClick={()=>{loadWatchlist();loadMonitorSettings()}}><RefreshCw size={15}/> Refresh</button><button className="btn btn-primary" onClick={runMonitorNow} disabled={monitorBusy||!watchlist.length}><Zap size={15}/> {monitorBusy?'Scanning…':'Scan all now'}</button></div></div>
+          <div className="monitor-grid">
+            <div className="panel monitor-settings-panel">
+              <div className="panel-heading"><div><h3>Automatic monitoring</h3><p>Runs inside this FastAPI process; no separate monitor terminal.</p></div><span className={`monitor-state ${monitorSettings.enabled?'active':'paused'}`}>{monitorSettings.enabled?'ACTIVE':'PAUSED'}</span></div>
+              <div className="monitor-settings-body">
+                <label className="monitor-toggle"><span><strong>Scheduled scans</strong><small>Automatically recheck every watched domain.</small></span><input type="checkbox" checked={!!monitorSettings.enabled} disabled={monitorBusy} onChange={e=>saveMonitorSettings({enabled:e.target.checked})}/></label>
+                <label className="monitor-interval-label">CHECK INTERVAL</label>
+                <select className="plain-input" value={String(monitorSettings.interval_minutes||60)} disabled={monitorBusy} onChange={e=>saveMonitorSettings({interval_minutes:Number(e.target.value)})}>
+                  <option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60">Every 60 minutes</option><option value="180">Every 3 hours</option><option value="360">Every 6 hours</option><option value="720">Every 12 hours</option><option value="1440">Every 24 hours</option>
+                </select>
+                <div className="monitor-meta"><span>Last run</span><strong>{fmtDate(monitorSettings.last_run)}</strong></div>
+                <div className="monitor-meta"><span>Next scheduled run</span><strong>{monitorSettings.enabled?'After the selected interval':'Paused'}</strong></div>
+                <p className="monitor-footnote">The computer and API must stay running. The first automatic pass runs after the selected interval; use “Scan all now” for an immediate check.</p>
+              </div>
+            </div>
+            <div className="panel monitor-watch-panel">
+              <div className="panel-heading"><div><h3>Domain watchlist</h3><p>Domains stored in your local SQLite monitoring database</p></div><span className="count-pill">{watchlist.length}</span></div>
+              <div className="watch-add"><input value={domain} onChange={e=>setDomain(e.target.value)} placeholder="example.com"/><button className="btn btn-primary" onClick={addWatch}><Plus size={14}/> Add domain</button></div>
+              {watchlist.length?<div className="table-wrap"><table><thead><tr><th>DOMAIN</th><th>SCORE</th><th>POSTURE</th><th>LAST SCAN</th><th>ACTION</th></tr></thead><tbody>{watchlist.map(w=><tr key={w.domain}><td><strong>{w.domain}</strong></td><td>{w.score===null?'Not scanned':`${w.score}/100`}</td><td>{w.tier ? postureLabel(w.tier) : '—'}</td><td>{fmtDate(w.scanned_at)}</td><td><button className="btn btn-secondary monitor-scan-one" disabled={monitorBusy} onClick={async()=>{setMonitorBusy(true);try{await request('/api/monitor/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:w.domain})});await loadWatchlist();setToast(`Scanned ${w.domain}.`)}catch(err){setError(err.message)}finally{setMonitorBusy(false)}}}><RefreshCw size={13}/> Scan</button><button className="icon-btn danger-hover" onClick={()=>removeWatch(w.domain)} title="Remove"><X size={15}/></button></td></tr>)}</tbody></table></div>:<div className="empty-small">Your watchlist is empty. Add a domain to start monitoring.</div>}
+            </div>
+          </div>
+          <div className="notice section-gap"><CircleHelp size={17}/><div><strong>How monitoring works</strong><p>Scheduled scans run automatically while this local application is running. Regressions are checked again before alerts are recorded. The history uses the official rule-based score so results remain comparable.</p></div></div>
         </section>}
         </div>
         {page==='overview'&&<aside className="intel-rail" aria-label="Security operations status">

@@ -52,15 +52,26 @@ def percentile(score):
             "created": str(ref.get("created", ""))}
 
 
-SUMMARY_PROMPT = """You are an email-security auditor. Write 2 plain-language sentences
-(at most 60 words) summarizing this assessment for a non-expert.
-Use ONLY the facts below. Do not add findings, change severities, or invent numbers.
-A protocol that is present but weak is "weak", never "missing". Unverified checks
-are unknown, not failures. Return plain text only, no JSON, no bullet points.
+SUMMARY_PROMPT = """You are an email-security auditor. Write a concise, plain-language
+explanation for a non-expert (about 120-160 words). Explain the overall posture, the
+most important verified findings, and the practical remediation steps supplied below.
+Use ONLY the facts below. Do not add findings, change severities, invent numbers, or
+claim a control is missing when it is only weak. Unverified checks are unknown, not
+failures. Clearly distinguish verified findings from checks that could not be verified.
+Return plain text only, with short paragraphs and blank lines between sections; no Markdown markers,
+no asterisks, no JSON. Use these exact section headings on separate lines:
+Overall posture
+Verified findings
+What remains unknown
+Recommended next steps
+Only repeat remediation steps that are explicitly supplied in the findings above. Do not invent
+additional actions or generic best-practice advice. If a finding has no supplied action, say that
+no specific action was provided. Do not recommend changing SPF from ~all to -all unless that
+exact action is present in the supplied finding, and preserve its stated condition.
 
 Domain: {domain}
-Score: {score}/100 (posture category: {tier}). Evidence coverage: {confidence}% of total check weight.
-Findings (already decided):
+Primary ML score: {score}/100 (internal risk tier: {tier}; low means strong posture, medium means moderate posture, high means weak posture). Evidence coverage: {confidence}% of total check weight; this is not model confidence.
+Findings and existing remediation guidance (already decided by the rule engine):
 {findings}
 Could not be verified: {unverified}
 """
@@ -109,7 +120,10 @@ def template_summary(report):
 
 
 def _prompt(report):
-    findings = "\n".join(f"- [{f['severity']}] {f['issue']}" for f in report["findings"]) or "- none"
+    findings = "\n".join(
+        f"- [{f['severity']}] {f['issue']} | Recommended action: {f.get('fix') or 'No specific fix supplied.'}"
+        for f in report["findings"]
+    ) or "- none"
     return SUMMARY_PROMPT.format(
         domain=report["domain"], score=report["score"], tier=report["tier"],
         confidence=report["confidence"], findings=findings,
@@ -141,35 +155,33 @@ def summarize_with_claude(report):
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def build_report(raw, scorer="rules", llm=None):
+def build_report(raw, scorer="model", llm=None):
     """
-    scorer: "rules" (shared scoring.py) or "model" (trained random forest)
+    scorer: retained for API compatibility; the trained Random Forest is primary
     llm:    None (template summary), "ollama", or "claude"
     Always returns a complete report; problems are listed in report["notes"].
     """
     ev = scoring.evaluate(scoring.raw_to_states(raw))
     report = {
         "domain": raw.get("domain", ""),
-        "score": ev["score"],
-        "tier": ev["tier"],
+        "score": None,
+        "tier": "unknown",
         "assessment_status": ev["assessment_status"],
         "rule_score": ev["score"],
         "rule_tier": ev["tier"],
         "ml_score": None,
         "ml_tier": None,
-        # Backward-compatible key; this is weighted evidence coverage, not
-        # statistical confidence that the score is correct.
         "confidence": ev["confidence"],
         "evidence_coverage": ev["confidence"],
         "checks": ev["checks"],
         "findings": ev["findings"],
         "diagnostics": ev["diagnostics"],
         "unverified": ev["unverified"],
-        "scorer": "rules",
+        "scorer": "machine_learning",
         "notes": [],
         "info": [],
         "domain_exists": raw.get("domain_exists"),
-        "percentile": percentile(ev["score"]),
+        "percentile": None,
     }
     dmarc_raw = raw.get("dmarc") or {}
     if dmarc_raw.get("inherited"):
@@ -177,23 +189,19 @@ def build_report(raw, scorer="rules", llm=None):
             f"No DMARC record exists at {raw.get('domain')}, so the policy of the parent domain "
             f"{dmarc_raw.get('policy_domain')} applies (effective policy: {dmarc_raw.get('policy')}).")
     if raw.get("domain_exists") is False:
-        report["notes"].append(f"{raw.get('domain')} does not exist in DNS (NXDOMAIN), so nothing could be scored. "
-                               "Check the spelling; your DNS resolver could also be blocking the name.")
-
-    if scorer == "model" and ev["score"] is not None:
-        # The ML model is trained on synthetic labels derived from this same
-        # rubric. It is therefore an experimental approximation, not an
-        # independent security verdict. Keep the transparent rule score as
-        # the official score and expose the model output separately.
-        if not model_available():
-            report["notes"].append("Trained model files not found. Run generate_training_data.py "
-                                   "then train_classifier.py to enable the experimental comparison.")
-        else:
-            try:
-                report["ml_score"], report["ml_tier"] = model_predict(ev["states"])
-                report["scorer"] = "rules (official) + ML (experimental)"
-            except Exception as e:
-                report["notes"].append(f"Experimental ML prediction failed ({e}); rule score remains authoritative.")
+        report["notes"].append(
+            f"{raw.get('domain')} does not exist in DNS (NXDOMAIN), so nothing could be scored. "
+            "Check the spelling; your DNS resolver could also be blocking the name.")
+    elif ev["score"] is None:
+        report["notes"].append("Insufficient verified evidence to calculate a posture score.")
+    elif not model_available():
+        raise RuntimeError("Trained ML model files are missing. Run train_classifier.py before scanning.")
+    else:
+        # The model prediction is the primary score; rule score remains visible as a cross-check.
+        report["ml_score"], report["ml_tier"] = model_predict(ev["states"])
+        report["score"] = report["ml_score"]
+        report["tier"] = report["ml_tier"]
+        report["percentile"] = percentile(report["score"])
 
     summary = None
     if llm and report["score"] is not None:

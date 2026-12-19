@@ -3,6 +3,8 @@ SecureMailScope API: thin FastAPI adapter around the existing Python engine.
 Run with: uvicorn api:app --reload --host 127.0.0.1 --port 8000
 """
 import json
+import asyncio
+from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 
@@ -15,7 +17,7 @@ import ai_layer
 import checks
 import email_analyzer
 import monitor
-
+import traceback
 app = FastAPI(
     title="SecureMailScope API",
     version="0.1.0",
@@ -27,15 +29,89 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_scheduler_task = None
+_scheduler_wakeup = asyncio.Event()
+
+
+def _monitor_settings():
+    conn = monitor.connect()
+    try:
+        return monitor.get_scheduler_settings(conn)
+    finally:
+        conn.close()
+
+
+async def _monitor_scheduler():
+    """Persistent, configurable scheduler owned by this FastAPI process."""
+    while True:
+        _scheduler_wakeup.clear()
+        settings = await asyncio.to_thread(_monitor_settings)
+        if not settings["enabled"]:
+            await _scheduler_wakeup.wait()
+            continue
+        interval = settings["interval_minutes"] * 60
+        try:
+            await asyncio.wait_for(_scheduler_wakeup.wait(), timeout=interval)
+            continue  # settings changed; reload them before scheduling
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await asyncio.to_thread(_run_monitor_pass)
+        except Exception as exc:
+            print(f"Scheduled monitoring pass failed: {type(exc).__name__}: {exc}")
+
+
+def _run_monitor_pass(domain=None):
+    conn = monitor.connect()
+    try:
+        if domain:
+            result = monitor.scan_domain(conn, checks.validate_domain(domain))
+            results = [result]
+            if not result.get("skipped"):
+                monitor.notify(result["domain"], result["alerts"])
+        else:
+            results = monitor.scan_all(conn)
+        monitor.set_scheduler_last_run(conn)
+        return results
+    finally:
+        conn.close()
+
+
+@app.on_event("startup")
+async def start_monitor_scheduler():
+    global _scheduler_task
+    if _scheduler_task is None or _scheduler_task.done():
+        _scheduler_task = asyncio.create_task(_monitor_scheduler())
+
+
+@app.on_event("shutdown")
+async def stop_monitor_scheduler():
+    global _scheduler_task
+    if _scheduler_task:
+        _scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _scheduler_task
+        _scheduler_task = None
 
 class ScanRequest(BaseModel):
     domain: str = Field(min_length=1, max_length=253)
     selectors: list[str] = Field(default_factory=list, max_length=40)
     include_mx_tls: bool = True
-    scorer: str = "rules"
+    scorer: str = "model"
+    llm: Optional[str] = "ollama"
+
+
+class MonitorSettingsRequest(BaseModel):
+    enabled: Optional[bool] = None
+    interval_minutes: Optional[int] = Field(default=None, ge=15, le=1440)
+
+
+class MonitorScanRequest(BaseModel):
+    domain: Optional[str] = Field(default=None, min_length=1, max_length=253)
 
 class WatchRequest(BaseModel):
     domain: str = Field(min_length=1, max_length=253)
@@ -48,19 +124,23 @@ def health():
 def scan_domain(payload: ScanRequest):
     if payload.scorer not in {"rules", "model"}:
         raise HTTPException(status_code=400, detail="scorer must be 'rules' or 'model'")
+    if payload.llm not in {None, "ollama"}:
+        raise HTTPException(status_code=400, detail="llm must be 'ollama' or null")
     try:
         domain = checks.validate_domain(payload.domain)
         selectors = list(dict.fromkeys(s.strip() for s in payload.selectors if s.strip()))
         raw = checks.assess_domain(domain, selectors or None, mx_tls=payload.include_mx_tls)
-        report = ai_layer.build_report(raw, scorer=payload.scorer, llm=None)
+        report = ai_layer.build_report(raw, scorer="model", llm=payload.llm)
         return {"report": report, "raw": raw}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        # Keep internal exception details in the local server log, not the browser response.
-        print(f"Scan failed for {payload.domain!r}: {type(exc).__name__}: {exc}")
-        raise HTTPException(status_code=500, detail="The scan could not be completed. Check the API terminal for details.")
-
+        print(f"\nScan failed for {payload.domain!r}")
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail="The scan could not be completed. Check the API terminal for details."
+        )
 @app.post("/api/email/analyze")
 async def analyze_email(file: UploadFile = File(...), lookup_sender: bool = False):
     name = (file.filename or "").lower()
@@ -76,6 +156,43 @@ async def analyze_email(file: UploadFile = File(...), lookup_sender: bool = Fals
     except Exception as exc:
         print(f"Email analysis failed: {type(exc).__name__}: {exc}")
         raise HTTPException(status_code=400, detail="Could not parse this email file.")
+
+@app.get("/api/monitor/settings")
+def get_monitor_settings():
+    conn = monitor.connect()
+    try:
+        return monitor.get_scheduler_settings(conn)
+    finally:
+        conn.close()
+
+
+@app.put("/api/monitor/settings")
+def put_monitor_settings(payload: MonitorSettingsRequest):
+    conn = monitor.connect()
+    try:
+        result = monitor.update_scheduler_settings(
+            conn, enabled=payload.enabled, interval_minutes=payload.interval_minutes
+        )
+        _scheduler_wakeup.set()
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/api/monitor/scan")
+async def run_monitor_scan(payload: Optional[MonitorScanRequest] = None):
+    try:
+        domain = payload.domain if payload else None
+        results = await asyncio.to_thread(_run_monitor_pass, domain)
+        return {"results": results}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        print(f"Manual monitoring scan failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail="Monitoring scan failed. Check the API terminal.")
+
 
 @app.get("/api/monitor/domains")
 def monitor_domains():

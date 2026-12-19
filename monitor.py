@@ -38,6 +38,7 @@ from pathlib import Path
 
 import checks
 import scoring
+import ai_layer
 
 try:
     import requests
@@ -63,12 +64,24 @@ def connect(path=None):
         CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scans(
             id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, scanned_at TEXT NOT NULL,
-            score INTEGER, tier TEXT, confidence INTEGER, states TEXT NOT NULL, raw TEXT NOT NULL);
+            score INTEGER, tier TEXT, confidence INTEGER, states TEXT NOT NULL, raw TEXT NOT NULL, scorer TEXT NOT NULL DEFAULT 'rules');
         CREATE INDEX IF NOT EXISTS idx_scans_domain ON scans(domain, id);
         CREATE TABLE IF NOT EXISTS alerts(
             id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, created_at TEXT NOT NULL,
             severity TEXT NOT NULL, message TEXT NOT NULL, scan_id INTEGER);
+        CREATE TABLE IF NOT EXISTS monitor_settings(
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            interval_minutes INTEGER NOT NULL DEFAULT 60,
+            last_run TEXT
+        );
+        INSERT OR IGNORE INTO monitor_settings(id, enabled, interval_minutes, last_run)
+        VALUES (1, 0, 60, NULL);
     """)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(scans)")}
+    if "scorer" not in columns:
+        conn.execute("ALTER TABLE scans ADD COLUMN scorer TEXT NOT NULL DEFAULT 'rules'")
+        conn.commit()
     return conn
 
 
@@ -105,6 +118,38 @@ def recent_alerts(conn, domain=None, limit=20):
     return conn.execute(q, args).fetchall()
 
 
+
+
+def get_scheduler_settings(conn):
+    row = conn.execute(
+        "SELECT enabled, interval_minutes, last_run FROM monitor_settings WHERE id = 1"
+    ).fetchone()
+    return {
+        "enabled": bool(row["enabled"]),
+        "interval_minutes": int(row["interval_minutes"]),
+        "last_run": row["last_run"],
+    }
+
+
+def update_scheduler_settings(conn, enabled=None, interval_minutes=None):
+    current = get_scheduler_settings(conn)
+    enabled_value = current["enabled"] if enabled is None else bool(enabled)
+    interval_value = current["interval_minutes"] if interval_minutes is None else int(interval_minutes)
+    if interval_value not in {15, 30, 60, 180, 360, 720, 1440}:
+        raise ValueError("Interval must be one of 15, 30, 60, 180, 360, 720 or 1440 minutes.")
+    conn.execute(
+        "UPDATE monitor_settings SET enabled = ?, interval_minutes = ? WHERE id = 1",
+        (1 if enabled_value else 0, interval_value),
+    )
+    conn.commit()
+    return get_scheduler_settings(conn)
+
+
+def set_scheduler_last_run(conn, value=None):
+    conn.execute("UPDATE monitor_settings SET last_run = ? WHERE id = 1", (value or _now(),))
+    conn.commit()
+
+
 # ---------------------------------------------------------------------------
 # Change detection
 # ---------------------------------------------------------------------------
@@ -132,7 +177,11 @@ def detect_changes(prev_states, new_states, prev_score, new_score):
 
 def _run(domain, assess):
     raw = assess(domain)
-    return raw, scoring.evaluate(scoring.raw_to_states(raw))
+    evidence = scoring.evaluate(scoring.raw_to_states(raw))
+    report = ai_layer.build_report(raw, scorer="model", llm=None)
+    evidence["score"] = report["score"]
+    evidence["tier"] = report["tier"]
+    return raw, evidence
 
 
 def scan_domain(conn, domain, assess=None, confirm_delay=20, sleep=time.sleep):
@@ -151,24 +200,27 @@ def scan_domain(conn, domain, assess=None, confirm_delay=20, sleep=time.sleep):
     alerts = []
     if prev:
         prev_states = json.loads(prev["states"])
-        alerts = detect_changes(prev_states, ev["states"], prev["score"], ev["score"])
+        prior_score = prev["score"] if (prev["scorer"] or "rules") == "model" else None
+        alerts = detect_changes(prev_states, ev["states"], prior_score, ev["score"])
         if confirm_delay is not None and any(sev != "info" for sev, _ in alerts):
             sleep(confirm_delay)                       # filter one-off blips
             raw, ev = _run(domain, assess)
             if ev["score"] is None:
                 return {"domain": domain, "skipped": "re-check failed to complete", "alerts": []}
-            alerts = detect_changes(prev_states, ev["states"], prev["score"], ev["score"])
+            prior_score = prev["score"] if (prev["scorer"] or "rules") == "model" else None
+            alerts = detect_changes(prev_states, ev["states"], prior_score, ev["score"])
 
     cur = conn.execute(
-        "INSERT INTO scans(domain, scanned_at, score, tier, confidence, states, raw) VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO scans(domain, scanned_at, score, tier, confidence, states, raw, scorer) "
+        "VALUES (?,?,?,?,?,?,?,?)",
         (domain, _now(), ev["score"], ev["tier"], ev["confidence"],
-         json.dumps(ev["states"]), json.dumps(raw, default=str)))
+         json.dumps(ev["states"]), json.dumps(raw, default=str), "model"))
     for sev, msg in alerts:
         conn.execute("INSERT INTO alerts(domain, created_at, severity, message, scan_id) VALUES (?,?,?,?,?)",
                      (domain, _now(), sev, msg, cur.lastrowid))
     conn.commit()
     return {"domain": domain, "scan_id": cur.lastrowid, "score": ev["score"], "tier": ev["tier"],
-            "confidence": ev["confidence"], "alerts": alerts, "first_scan": prev is None,
+            "confidence": ev["confidence"], "scorer": "model", "alerts": alerts, "first_scan": prev is None,
             "previous_score": prev["score"] if prev else None}
 
 
